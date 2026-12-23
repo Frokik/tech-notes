@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>From Raw Telemetry to Tactical Heatmaps: Spatial Bucketing and Confidence-Weighted Hotspots in Vanilla JavaScript</title><meta name="description" content="Schema-validated telemetry ingestion, spatial bucketing and confidence-weighted canvas heatmaps with zero dependencies."><meta name="author" content="Oleksandr Parfonov">
+<meta property="og:title" content="From Raw Telemetry to Tactical Heatmaps: Spatial Bucketing and Confidence-Weighted Hotspots in Vanilla JavaScript"><meta property="og:description" content="Schema-validated telemetry ingestion, spatial bucketing and confidence-weighted canvas heatmaps with zero dependencies."><meta property="og:type" content="article">
+<link rel="stylesheet" href="../style.css"></head><body>
+<header class="site"><div><a href="../">Oleksandr Parfonov · Tech Notes</a><a href="https://github.com/Frokik">GitHub</a></div></header>
+<main>
+<p class="meta">Oleksandr Parfonov · December 23, 2026 · ~11 min read · Source: <a href="https://github.com/Frokik/c9-stratsight">Frokik/c9-stratsight</a></p>
+<h1>From Raw Telemetry to Tactical Heatmaps: Spatial Bucketing and Confidence-Weighted Hotspots in Vanilla JavaScript</h1>
+<p>Esports analysts live in spreadsheets of coordinates. A professional VALORANT match emits thousands of events (ability casts, kills, weapon purchases), each with a normalized <code>x</code>/<code>y</code> position, a round clock and a player. The scouting question a coach asks is much smaller: <em>"Where does this team put its utility, how often, and should I believe the number?"</em></p>
+<p><a href="https://github.com/Frokik/c9-stratsight">C9 StratSight</a> is my answer to that question: a zero-dependency, static web app that ingests GRID-style telemetry, aggregates it into named map zones, renders a heatmap on <code>&lt;canvas&gt;</code>, and attaches an explicit confidence tier to every claim. No framework, no build step, no backend. This article walks through the three pieces that do the real work: schema-validated ingestion, spatial and temporal bucketing, and confidence-weighted rendering.</p>
+
+<h2>1. Architecture: a pure engine and a thin canvas layer</h2>
+<p>The project is split into three ES modules:</p>
+<table><tr><th>Module</th><th>Responsibility</th><th>Touches the DOM?</th></tr>
+<tr><td><code>src/maps.js</code></td><td>Map geometry: zones, sites, corridors in normalized 0–1 space</td><td>No</td></tr>
+<tr><td><code>src/engine.js</code></td><td>Parsing, filtering, aggregation, reports, Markdown export</td><td>No</td></tr>
+<tr><td><code>src/app.js</code></td><td>Event wiring and canvas rendering</td><td>Yes</td></tr></table>
+<p>The engine never sees a pixel. Every coordinate it handles is normalized to <code>[0, 1]</code>, and conversion to canvas space (<code>x * W</code>) happens only at draw time. This keeps the engine unit-testable in plain Node (<code>node --test tests/engine.test.mjs</code>) and lets the canvas be resized or re-rendered at any DPI without touching the maths.</p>
+
+<h2>2. Schema-validated ingestion with an adapter</h2>
+<p>Telemetry arrives in two shapes. The app's native, pre-normalized schema has three parallel arrays. Raw GRID-style exports are a flat <code>events</code> stream. Rather than forcing users to convert, <code>parseGridTelemetry</code> recognizes both, validates them structurally, and normalizes the second into the first:</p>
+<pre><code class="lang-js"><span class="k">export</span> <span class="k">function</span> parseGridTelemetry(rawInput) {
+  <span class="k">const</span> obj = <span class="k">typeof</span> rawInput === <span class="s">"string"</span> ? JSON.parse(rawInput) : rawInput;
+  <span class="k">if</span> (!obj || <span class="k">typeof</span> obj !== <span class="s">"object"</span>) {
+    <span class="k">throw</span> <span class="k">new</span> Error(<span class="s">"Telemetry payload must be a valid JSON object."</span>);
+  }
+
+  <span class="c">// Native schema</span>
+  <span class="k">if</span> (Array.isArray(obj.rounds) &amp;&amp; Array.isArray(obj.utilityEvents) &amp;&amp; Array.isArray(obj.operatorEvents)) {
+    <span class="k">if</span> (obj.rounds.length === <span class="n">0</span>) {
+      <span class="k">throw</span> <span class="k">new</span> Error(<span class="s">"Telemetry dataset must contain at least one round."</span>);
+    }
+    <span class="k">return</span> {
+      meta: obj.meta || { schema: <span class="s">"grid-valorant-tactical-v1"</span>, source: <span class="s">"Imported JSON"</span> },
+      rounds: obj.rounds,
+      utilityEvents: obj.utilityEvents,
+      operatorEvents: obj.operatorEvents,
+    };
+  }
+
+  <span class="c">// GRID Event Stream adapter</span>
+  <span class="k">if</span> (Array.isArray(obj.events)) { <span class="c">/* normalize, see below */</span> }
+
+  <span class="k">throw</span> <span class="k">new</span> Error(<span class="s">"Unsupported JSON schema. Expected { rounds, utilityEvents, operatorEvents } or GRID { events: [...] }."</span>);
+}</code></pre>
+<p>This is a discriminated union in plain JavaScript: the presence and type of specific keys decides which branch applies, and anything that matches neither is rejected with an error that <em>names both accepted shapes</em>. Accepting both a string and an already-parsed object means the same function serves the file-upload path (text from <code>FileReader</code>) and the "load sample" path (<code>await resp.json()</code>).</p>
+
+<h3>Normalizing the event stream defensively</h3>
+<p>Real exports are messy: field names vary (<code>roundNumber</code> vs <code>round</code>, <code>timeSec</code> vs <code>clockSec</code>), coordinates occasionally fall outside the map, and some events lack a map entirely. The adapter handles each case explicitly:</p>
+<pre><code class="lang-js"><span class="k">for</span> (<span class="k">let</span> i = <span class="n">0</span>; i &lt; obj.events.length; i++) {
+  <span class="k">const</span> ev = obj.events[i];
+  <span class="k">const</span> roundNum = Number(ev.roundNumber || ev.round || <span class="n">1</span>);
+  <span class="k">const</span> roundId = ev.roundId || <span class="s">`${matchId}-R${roundNum}`</span>;
+  <span class="k">if</span> (!roundMap.has(roundId)) {
+    roundMap.set(roundId, {
+      roundId, matchId,
+      team: ev.team || team,
+      map: ev.map &amp;&amp; MAPS[ev.map] ? ev.map : map,
+      side: ev.side || <span class="s">"defense"</span>,
+      roundNumber: roundNum,
+      <span class="c">/* ... */</span>
+    });
+  }
+  <span class="k">const</span> x = Math.max(<span class="n">0.05</span>, Math.min(<span class="n">0.95</span>, Number(ev.x ?? <span class="n">0.5</span>)));
+  <span class="k">const</span> y = Math.max(<span class="n">0.05</span>, Math.min(<span class="n">0.95</span>, Number(ev.y ?? <span class="n">0.5</span>)));
+  <span class="k">const</span> timeSec = Number(ev.timeSec ?? ev.clockSec ?? <span class="n">12</span>);
+  <span class="c">/* route into utilityEvents or operatorEvents by ev.type */</span>
+}
+
+<span class="k">const</span> rounds = [...roundMap.values()];
+<span class="k">if</span> (rounds.length === <span class="n">0</span>) {
+  <span class="k">throw</span> <span class="k">new</span> Error(<span class="s">"GRID event stream contained no valid rounds."</span>);
+}</code></pre>
+<p>Some deliberate choices here:</p>
+<ul>
+<li><strong>Rounds are derived, not trusted.</strong> The <code>Map</code> keyed by <code>roundId</code> builds the round table from the events themselves, so the round count used later as a denominator is exactly the set of rounds that actually have data.</li>
+<li><strong>Clamping instead of rejecting coordinates.</strong> Positions are clamped into <code>[0.05, 0.95]</code>, the playable interior of the normalized map. One out-of-bounds sample shouldn't fail an entire import, but it also shouldn't render off-canvas.</li>
+<li><strong><code>??</code> vs <code>||</code>.</strong> Coordinates use nullish coalescing because <code>0</code> is a valid position; <code>ev.x || 0.5</code> would silently move every event on the left edge to the centre. Round numbers use <code>||</code> because round 0 doesn't exist.</li>
+<li><strong>Unknown maps are whitelisted.</strong> <code>MAPS[ev.map] ? ev.map : map</code> guarantees every downstream lookup into map geometry succeeds.</li>
+</ul>
+<p>In the UI, both import paths wrap the call in <code>try/catch</code> and surface <code>err.message</code> directly, which is why every <code>throw</code> above is written as a sentence a human can act on.</p>
+
+<h2>3. Spatial bucketing: from points to named zones</h2>
+<p>A raw scatter of 2,000 points is pretty but says nothing. Coaches think in callouts ("A Main", "Mid Courtyard"), so each map in <code>maps.js</code> defines a list of zones with a centre in normalized space, and each event is assigned to its nearest zone centre:</p>
+<pre><code class="lang-js"><span class="k">export</span> <span class="k">function</span> findNearestZone(mapId, x, y) {
+  <span class="k">const</span> map = MAPS[mapId];
+  <span class="k">if</span> (!map) <span class="k">return</span> { id: <span class="s">"unknown"</span>, name: <span class="s">"Unmapped Zone"</span>, x, y, radius: <span class="n">0.1</span> };
+  <span class="k">let</span> best = map.zones[<span class="n">0</span>];
+  <span class="k">let</span> bestDist = Infinity;
+  <span class="k">for</span> (<span class="k">const</span> z <span class="k">of</span> map.zones) {
+    <span class="k">const</span> d = Math.hypot(z.x - x, z.y - y);
+    <span class="k">if</span> (d &lt; bestDist) {
+      bestDist = d;
+      best = z;
+    }
+  }
+  <span class="k">return</span> best;
+}</code></pre>
+<p>Geometrically this partitions the map into a Voronoi diagram over the zone centres, without ever constructing the diagram. With roughly a dozen zones per map, a linear scan is O(zones) per event and finishes the whole dataset in well under a millisecond, so a k-d tree or grid index would only add complexity. If zone counts grew into the hundreds, a uniform grid of precomputed nearest-zone lookups would be the next step.</p>
+<p>Nearest-centre assignment has a known weakness: zones of very different sizes get boundaries in the "wrong" place, because a Voronoi edge sits halfway between centres regardless of how big each area is. The fix used here is cheap: place centres carefully per map and report the <em>actual</em> mean position of events in each bucket (below), so the drawn hotspot follows the data rather than the zone label.</p>
+
+<h3>Aggregating per bucket</h3>
+<p>Once each event has a zone, <code>computeUtilityReport</code> folds events into per-zone accumulators:</p>
+<pre><code class="lang-js"><span class="k">const</span> b = zoneBuckets.get(z.id);
+b.events.push(ev);
+b.roundIds.add(ev.roundId);
+b.abilities[ev.ability] = (b.abilities[ev.ability] || <span class="n">0</span>) + <span class="n">1</span>;
+b.agents[ev.agent] = (b.agents[ev.agent] || <span class="n">0</span>) + <span class="n">1</span>;
+b.players[ev.player] = (b.players[ev.player] || <span class="n">0</span>) + <span class="n">1</span>;
+b.categories[ev.category] = (b.categories[ev.category] || <span class="n">0</span>) + <span class="n">1</span>;
+b.sumX += ev.x;
+b.sumY += ev.y;</code></pre>
+<p>Then each bucket is reduced into a summary:</p>
+<pre><code class="lang-js"><span class="k">const</span> zones = [...zoneBuckets.values()]
+  .map((b) =&gt; {
+    <span class="k">const</span> roundCount = b.roundIds.size;
+    <span class="k">const</span> frequencyPct = Math.round((roundCount / totalRounds) * <span class="n">100</span>);
+    <span class="k">return</span> {
+      zoneId: b.zoneId,
+      zoneName: b.zoneName,
+      avgX: Number((b.sumX / b.events.length).toFixed(<span class="n">2</span>)),
+      avgY: Number((b.sumY / b.events.length).toFixed(<span class="n">2</span>)),
+      eventCount: b.events.length,
+      roundCount,
+      totalRounds,
+      frequencyPct,
+      hardFraction: <span class="s">`${roundCount}/${totalRounds} rounds`</span>,
+      topAbility: topKey(b.abilities),
+      topAgent: topKey(b.agents),
+    };
+  })
+  .sort((a, b) =&gt; b.roundCount - a.roundCount || b.eventCount - a.eventCount);</code></pre>
+<p>The most important line is <code>b.roundIds.add(ev.roundId)</code>. Frequency is measured in <strong>distinct rounds</strong>, not events. If a Sentinel drops three trips in B Main in one round, that's one round of B Main presence, not three. Counting events would let a single utility-heavy round dominate the map; counting rounds answers the coach's real question, "how often do they do this?". Event count survives only as a tiebreaker in the sort.</p>
+<p>Two more details: <code>avgX/avgY</code> is the centroid of the bucket's actual events, computed in O(1) per event with running sums rather than a second pass; and <code>hardFraction</code> keeps the raw numerator and denominator next to the percentage. "67%" invites over-reading; "2/3 rounds" doesn't.</p>
+
+<h3>Temporal bucketing</h3>
+<p>The same idea applies to time. Round phases are bucketed into early, mid and late windows, with the bucket function written as ordered thresholds so every second maps to exactly one bucket:</p>
+<pre><code class="lang-js"><span class="k">export</span> <span class="k">function</span> getTimeBucketId(timeSec) {
+  <span class="k">if</span> (timeSec &lt;= <span class="n">20</span>) <span class="k">return</span> <span class="s">"0-20s"</span>;
+  <span class="k">if</span> (timeSec &lt;= <span class="n">40</span>) <span class="k">return</span> <span class="s">"20-40s"</span>;
+  <span class="k">return</span> <span class="s">"40-100s"</span>;
+}</code></pre>
+<p>This is what lets the operator report say "aggressive forward AWP peeks in the first 20 seconds" versus "passive pixel-angle holds late", a distinction that changes how a team should clear the angle.</p>
+
+<h2>4. Confidence as a first-class output</h2>
+<p>Small samples lie. A team that showed one A-site retake in a three-round sample has a "100%" tendency. StratSight therefore tiers every report by the number of rounds behind it:</p>
+<pre><code class="lang-js"><span class="k">export</span> <span class="k">function</span> getConfidenceTier(sampleRounds) {
+  <span class="k">if</span> (sampleRounds &gt;= <span class="n">30</span>) <span class="k">return</span> { tier: <span class="s">"High"</span>, color: <span class="s">"#22C55E"</span> };
+  <span class="k">if</span> (sampleRounds &gt;= <span class="n">15</span>) <span class="k">return</span> { tier: <span class="s">"Medium"</span>, color: <span class="s">"#F59E0B"</span> };
+  <span class="k">return</span> { tier: <span class="s">"Low"</span>, color: <span class="s">"#EF4444"</span> };
+}</code></pre>
+<p>The thresholds are intentionally simple. A binomial confidence interval would be more rigorous, but analysts need to read the badge in half a second during a VOD review. Fifteen rounds is roughly one map half; thirty is about a full map. The UI renders the tier next to every report header (<code>High Confidence (34 rds)</code>), and the auto-generated anti-strategies carry the same context, so a recommendation built on four rounds is visibly labelled as such.</p>
+
+<h2>5. Confidence-weighted hotspot rendering on canvas</h2>
+<p>Rendering happens in layers, back to front: background grid, map geometry, a density layer of raw events, and finally the aggregated hotspots.</p>
+<h3>The density layer</h3>
+<p>Each raw event is drawn as a low-alpha radial gradient. Overlapping gradients add up visually, so dense areas glow without any explicit kernel density estimation:</p>
+<pre><code class="lang-js"><span class="k">for</span> (<span class="k">const</span> ev <span class="k">of</span> filtered.utilityEvents) {
+  <span class="k">const</span> px = ev.x * W;
+  <span class="k">const</span> py = ev.y * H;
+  <span class="k">const</span> grad = ctx.createRadialGradient(px, py, <span class="n">2</span>, px, py, <span class="n">34</span>);
+  grad.addColorStop(<span class="n">0</span>, <span class="s">"rgba(244, 63, 94, 0.28)"</span>);
+  grad.addColorStop(<span class="n">0.5</span>, <span class="s">"rgba(245, 158, 11, 0.15)"</span>);
+  grad.addColorStop(<span class="n">1</span>, <span class="s">"rgba(0, 174, 239, 0)"</span>);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(px, py, <span class="n">34</span>, <span class="n">0</span>, Math.PI * <span class="n">2</span>);
+  ctx.fill();
+}</code></pre>
+<p>The key is the alpha budget. At 0.28 peak alpha, about four overlapping events saturate toward solid colour, which matches the scale at which a coach starts to care. Fading to fully transparent at the edge avoids the hard circular seams you'd get from a flat fill.</p>
+<h3>The hotspot layer</h3>
+<p>On top, the six highest-frequency zones are drawn as pins at their event centroid, coloured by frequency, with the hard fraction as a label:</p>
+<pre><code class="lang-js"><span class="k">for</span> (<span class="k">const</span> z <span class="k">of</span> utilReport.zones.slice(<span class="n">0</span>, <span class="n">6</span>)) {
+  <span class="k">const</span> px = z.avgX * W;
+  <span class="k">const</span> py = z.avgY * H;
+  ctx.fillStyle = z.frequencyPct &gt;= <span class="n">60</span> ? <span class="s">"#f43f5e"</span> : <span class="s">"#f59e0b"</span>;
+  ctx.beginPath();
+  ctx.arc(px, py, <span class="n">10</span>, <span class="n">0</span>, Math.PI * <span class="n">2</span>);
+  ctx.fill();
+
+  <span class="k">const</span> label = <span class="s">`${z.frequencyPct}% (${z.roundCount}/${z.totalRounds})`</span>;
+  ctx.font = <span class="s">"700 11px Inter, sans-serif"</span>;
+  <span class="k">const</span> tw = ctx.measureText(label).width + <span class="n">12</span>;
+  ctx.fillStyle = <span class="s">"rgba(7, 13, 24, 0.88)"</span>;
+  ctx.fillRect(px - tw / <span class="n">2</span>, py - <span class="n">30</span>, tw, <span class="n">18</span>);
+  ctx.fillStyle = <span class="s">"#f8fafc"</span>;
+  ctx.textAlign = <span class="s">"center"</span>;
+  ctx.fillText(label, px, py - <span class="n">17</span>);
+
+  currentHotspots.push({ type: <span class="s">"utility"</span>, px, py, data: z });
+}</code></pre>
+<p>Three rendering decisions carry the "confidence-weighted" idea through to the pixels:</p>
+<ul>
+<li><strong>Capping at six.</strong> Showing every zone turns the map into noise; the sort by distinct rounds guarantees the six shown are the most reliable tendencies.</li>
+<li><strong>Labels carry the denominator.</strong> <code>67% (2/3)</code> and <code>67% (24/36)</code> draw the same pin colour but read very differently, which is exactly the point.</li>
+<li><strong>Measured label backgrounds.</strong> <code>measureText</code> sizes a dark pill behind each label so text stays legible over the brightest part of the density layer.</li>
+</ul>
+<p>Finally, every drawn pin is pushed into <code>currentHotspots</code> with its pixel position. Canvas has no DOM nodes to attach events to, so this array is the hit-testing index: on a canvas <code>click</code> the app walks this array, finds the hotspot under the cursor and opens its details (top agent, ability, player and round fraction).</p>
+
+<h2>6. Testing the engine without a browser</h2>
+<p>Because nothing in <code>engine.js</code> touches the DOM, the tests run on Node's built-in runner against a seeded synthetic dataset (<code>buildBuiltInDataset(seed)</code> uses a deterministic RNG, so fixtures are stable across runs). Its 8 tests cover filtering, utility and operator reports, anti-strategy generation, GRID-stream parsing and the Markdown scouting-brief export. Determinism matters: a heatmap test that depends on <code>Math.random()</code> is a flaky test waiting to happen.</p>
+
+<h2>7. Takeaways</h2>
+<ol>
+<li><strong>Normalize once, at the boundary.</strong> One adapter turns every accepted input into one internal shape, and errors there should name the accepted shapes.</li>
+<li><strong>Bucket by meaning, count by the right unit.</strong> Nearest-centre zones give named, Voronoi-style regions for free; counting distinct rounds instead of events answers the actual question.</li>
+<li><strong>Make confidence visible everywhere.</strong> Tiers in headers, fractions in labels, and a sort order that favours well-supported patterns.</li>
+<li><strong>Keep canvas dumb.</strong> Rendering reads precomputed summaries and records hit areas; all the logic lives in a testable pure module.</li>
+</ol>
+<p>Source code and tests: <a href="https://github.com/Frokik/c9-stratsight">Frokik/c9-stratsight</a>. Live demo: <a href="https://frokik.github.io/c9-stratsight/">frokik.github.io/c9-stratsight</a>.</p>
+<p><a href="../">← All notes</a></p>
+<footer>© 2026 Oleksandr Parfonov · Licensed MIT (code samples) · <a href="https://github.com/Frokik/tech-notes">Source</a></footer></main></body></html>

@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>One Validator, Two Runtimes: Building a Universal ES-Module Auditor for the Browser and the CLI</title><meta name="description" content="Building one pure ES module that powers both a browser UI and a Node CLI: DFS cycle detection, CORS boundaries and exit-code design."><meta name="author" content="Oleksandr Parfonov">
+<meta property="og:title" content="One Validator, Two Runtimes: Building a Universal ES-Module Auditor for the Browser and the CLI"><meta property="og:description" content="Building one pure ES module that powers both a browser UI and a Node CLI: DFS cycle detection, CORS boundaries and exit-code design."><meta property="og:type" content="article">
+<link rel="stylesheet" href="../style.css"></head><body>
+<header class="site"><div><a href="../">Oleksandr Parfonov · Tech Notes</a><a href="https://github.com/Frokik">GitHub</a></div></header>
+<main>
+<p class="meta">Oleksandr Parfonov · December 23, 2026 · ~12 min read · Source: <a href="https://github.com/Frokik/agentweb-inspector">Frokik/agentweb-inspector</a></p>
+<h1>One Validator, Two Runtimes: Building a Universal ES-Module Auditor for the Browser and the CLI</h1>
+<p>Most validation tools are written twice. There is a web version that a person pastes a URL into, and there is a CLI that a CI pipeline runs, and over a few months the two drift apart until they disagree about what "valid" means. When I built <a href="https://github.com/Frokik/agentweb-inspector">AgentWeb Inspector</a>, a trust auditor for "Open Agentic Websites" (sites that publish an <code>agent-manifest.json</code> describing a network of LLM agents a visitor's browser can run), I set one hard constraint: <strong>a single ES module must contain all the audit logic, and both the browser UI and the Node CLI must import it unchanged.</strong></p>
+<p>This article walks through the design decisions that make that work: keeping the core pure, modelling agent delegation as a graph and detecting cycles with an iterative-friendly DFS, treating CORS as a first-class part of the trust boundary, and designing CLI exit codes so the same audit can gate a deploy. All code is taken from the real repository.</p>
+
+<h2>1. The constraint: a pure core with injected I/O</h2>
+<p>The browser and Node disagree about almost every I/O primitive: <code>fs</code> doesn't exist in the browser, <code>document</code> doesn't exist in Node, and even <code>fetch</code> behaves differently because only the browser enforces CORS. The only way to share code across both is to push every side effect to the edges. The core module, <code>lib/oaw-validator.mjs</code>, exports a function that takes <em>already-loaded data</em> and returns a report object:</p>
+<pre><code class="lang-js"><span class="k">export</span> <span class="k">function</span> auditBundle({
+  siteUrl = <span class="s">"local://bundle"</span>,
+  manifest = <span class="k">null</span>,
+  network = <span class="k">null</span>,
+  agentMcp = <span class="k">null</span>,
+  corsOrigin = <span class="s">"*"</span>,
+  hasWellKnown = <span class="k">true</span>
+} = {}) {
+  <span class="k">const</span> checks = [];
+  <span class="k">const</span> add = (id, dimension, weight, severity, passed, message, remediation = <span class="s">""</span>) =&gt; {
+    checks.push({ id, dimension, weight, severity, passed: Boolean(passed), message, remediation });
+  };
+  <span class="k">const</span> graph = extractGraph(manifest, network);
+  <span class="k">const</span> secretHits = scanForSecrets({ manifest, network });
+  <span class="k">const</span> instrScan = scanInstructions(network);
+  <span class="c">// ... 22 weighted checks across 5 dimensions ...</span>
+}</code></pre>
+<p>Notice what is <em>not</em> a parameter: a URL to fetch, a path to read, a DOM node to render into. The caller does the loading. Even the CORS header, which only exists as a property of an HTTP response, is passed in as a plain string (<code>corsOrigin</code>). This makes the function deterministic: same inputs, same report, in any runtime. It also makes it trivially testable: the test suite builds manifests as object literals and asserts on <code>checks</code>, with no mocking of the network at all.</p>
+<p>The rule I followed while writing it was simple: if a line in the core would need a polyfill or a conditional <code>typeof window</code> check, it belongs in an adapter instead. The core ended up with zero imports.</p>
+
+<h2>2. A small, explainable scoring model</h2>
+<p>Each check carries a <code>weight</code> and a <code>severity</code>. Weights across the five dimensions (Manifest &amp; Discovery, Network Graph Integrity, Peer Policy &amp; CORS Boundary, Prompt-Injection &amp; Instruction Hygiene, and Tool Permissions &amp; BYOK Safety) sum to 100, so the score is a percentage a human can reason about. Grade and verdict are deliberately separate functions:</p>
+<pre><code class="lang-js"><span class="k">function</span> scoreToGrade(score) {
+  <span class="k">if</span> (score &gt;= <span class="n">95</span>) <span class="k">return</span> <span class="s">"A+"</span>;
+  <span class="k">if</span> (score &gt;= <span class="n">88</span>) <span class="k">return</span> <span class="s">"A"</span>;
+  <span class="k">if</span> (score &gt;= <span class="n">78</span>) <span class="k">return</span> <span class="s">"B"</span>;
+  <span class="k">if</span> (score &gt;= <span class="n">65</span>) <span class="k">return</span> <span class="s">"C"</span>;
+  <span class="k">if</span> (score &gt;= <span class="n">50</span>) <span class="k">return</span> <span class="s">"D"</span>;
+  <span class="k">return</span> <span class="s">"F"</span>;
+}
+
+<span class="k">function</span> scoreToVerdict(score, criticalFailures) {
+  <span class="k">if</span> (criticalFailures &gt; <span class="n">0</span> || score &lt; <span class="n">55</span>) <span class="k">return</span> <span class="s">"UNTRUSTED"</span>;
+  <span class="k">if</span> (score &lt; <span class="n">85</span>) <span class="k">return</span> <span class="s">"CAUTION"</span>;
+  <span class="k">return</span> <span class="s">"TRUSTED"</span>;
+}</code></pre>
+<p>The separation matters. A site can score 90 and still be <code>UNTRUSTED</code> if a single <em>critical</em> check fails, for example a wildcard peer origin or a hardcoded API key. Averaging alone would let ten cosmetic passes hide one serious hole; the verdict function stops that. I'd recommend the pattern to anyone building a linter-with-a-score: <strong>keep the number for progress tracking, and let a separate rule decide the go/no-go.</strong></p>
+<p>Every check also carries a <code>remediation</code> string. A failing report that only says "P2 failed" is useless at 2 a.m.; one that says "Replace wildcard origins in allowed_peers with explicit HTTPS origins" can be fixed without opening the docs.</p>
+
+<h2>3. Agent delegation as a graph</h2>
+<p>An agent network is a list of tools, where each agent may reference other agents by name, website-provided tools (prefixed <code>website_</code>), or remote peers by URL. The first job is to turn that loose JSON into a typed graph, classifying every reference:</p>
+<pre><code class="lang-js"><span class="k">for</span> (<span class="k">const</span> ref <span class="k">of</span> refs) {
+  <span class="k">if</span> (<span class="k">typeof</span> ref !== <span class="s">"string"</span>) <span class="k">continue</span>;
+  <span class="k">let</span> kind = <span class="s">"unknown"</span>;
+  <span class="k">if</span> (agentNames.has(ref)) {
+    kind = <span class="s">"agent"</span>;
+  } <span class="k">else</span> <span class="k">if</span> (ref.startsWith(<span class="s">"website_"</span>)) {
+    kind = <span class="s">"website_tool"</span>;
+  } <span class="k">else</span> <span class="k">if</span> (/^https?:\/\<span class="c">//i.test(ref)) {</span>
+    kind = <span class="s">"peer"</span>;
+  } <span class="k">else</span> {
+    kind = <span class="s">"missing_ref"</span>;
+  }
+  edges.push({ <span class="k">from</span>: agent.name, to: ref, kind });
+}</code></pre>
+<p>The <code>missing_ref</code> bucket is the quiet hero here. A typo in a delegation target doesn't crash anything at authoring time; it fails at runtime when an LLM tries to call a tool that doesn't exist and either loops or hallucinates a response. Classifying it at audit time turns a confusing runtime behaviour into a one-line finding.</p>
+
+<h3>Cycle detection with a three-colour DFS</h3>
+<p>Delegation cycles are the most dangerous structural bug in an agent network. If agent A can delegate to B and B back to A, a sufficiently confused model can bounce a request between them until it exhausts a visitor's token budget, and in a BYOK setup that budget is the visitor's own money. So the validator only considers agent-to-agent edges and runs the classic white/grey/black DFS, where "grey" is represented by an explicit <code>inStack</code> set:</p>
+<pre><code class="lang-js"><span class="k">const</span> cycles = [];
+<span class="k">const</span> visited = <span class="k">new</span> Set();   <span class="c">// grey or black</span>
+<span class="k">const</span> inStack = <span class="k">new</span> Set();   <span class="c">// grey: on the current DFS path</span>
+<span class="k">const</span> stack = [];            <span class="c">// the path itself, for reporting</span>
+
+<span class="k">function</span> dfs(u) {
+  visited.add(u);
+  inStack.add(u);
+  stack.push(u);
+  <span class="k">for</span> (<span class="k">const</span> v <span class="k">of</span> adj.get(u) || []) {
+    <span class="k">if</span> (!visited.has(v)) {
+      dfs(v);
+    } <span class="k">else</span> <span class="k">if</span> (inStack.has(v)) {
+      <span class="c">// Back edge: slice the path from v to u and close the loop.</span>
+      <span class="k">const</span> idx = stack.indexOf(v);
+      cycles.push([...stack.slice(idx), v]);
+    }
+  }
+  stack.pop();
+  inStack.delete(u);
+}
+
+<span class="k">for</span> (<span class="k">const</span> name <span class="k">of</span> agentNames) {
+  <span class="k">if</span> (!visited.has(name)) dfs(name);
+}</code></pre>
+<p>Three details are worth calling out:</p>
+<ul>
+<li><strong>Why two sets instead of one.</strong> <code>visited</code> alone can't distinguish a back edge (a real cycle) from a cross edge into an already-finished subtree. Without <code>inStack</code>, a diamond shape (A→B, A→C, B→D, C→D) would be falsely reported as a cycle.</li>
+<li><strong>Keeping the path, not just a boolean.</strong> The parallel <code>stack</code> array costs O(depth) memory but lets the report print <code>planner -&gt; researcher -&gt; planner</code> instead of "a cycle exists". That's the difference between a finding and a fix.</li>
+<li><strong>The outer loop.</strong> Starting DFS from every unvisited node catches cycles in disconnected components, which in practice are exactly the forgotten, half-deleted agents nobody is looking at.</li>
+</ul>
+<p>The complexity is O(V + E), plus the <code>indexOf</code> on cycle discovery, which is bounded by path depth. Agent networks are tiny (tens of nodes), so recursion depth is not a concern; for graphs with tens of thousands of nodes I would convert this to an explicit stack with an iterator per frame to avoid blowing the call stack.</p>
+
+<h3>Orphans via BFS from the entry point</h3>
+<p>Every network declares a <code>front_man</code>, the agent that receives the user's message first. Anything not reachable from it is dead configuration, or worse, an agent someone forgot to remove that still carries instructions and tool permissions. A plain BFS finds those:</p>
+<pre><code class="lang-js"><span class="k">const</span> reachable = <span class="k">new</span> Set();
+<span class="k">if</span> (frontMan &amp;&amp; agentNames.has(frontMan)) {
+  <span class="k">const</span> queue = [frontMan];
+  reachable.add(frontMan);
+  <span class="k">while</span> (queue.length &gt; <span class="n">0</span>) {
+    <span class="k">const</span> curr = queue.shift();
+    <span class="k">for</span> (<span class="k">const</span> next <span class="k">of</span> adj.get(curr) || []) {
+      <span class="k">if</span> (!reachable.has(next)) {
+        reachable.add(next);
+        queue.push(next);
+      }
+    }
+  }
+}
+<span class="k">const</span> orphans = [...agentNames].filter(n =&gt; !reachable.has(n));</code></pre>
+<p>Running a DFS for cycles and a BFS for reachability over the same adjacency map is cheap and keeps each algorithm in its simplest textbook form, which matters when someone else has to review the code.</p>
+
+<h2>4. CORS is part of the trust boundary</h2>
+<p>An Open Agentic Website is consumed by <em>other</em> browsers and agents, so its artifacts are cross-origin by design. That creates two opposite failure modes, and the validator checks both.</p>
+<p><strong>Too closed:</strong> if <code>agent-manifest.json</code> is served without <code>Access-Control-Allow-Origin</code>, a peer page can't <code>fetch()</code> it at all. The site technically publishes a manifest, but no browser-based agent can read it. Check <code>P4_CORS_ENABLED</code> catches that.</p>
+<p><strong>Too open:</strong> the site's own <em>outbound</em> policy (which peers its agents may contact) must be narrow. Here the rules are strict and individually weighted:</p>
+<pre><code class="lang-js"><span class="k">const</span> peerMode = manifest?.peer_policy?.mode;
+<span class="k">const</span> safePeerMode = peerMode === <span class="s">"closed"</span> || peerMode === <span class="s">"allowlist"</span>;
+add(<span class="s">"P1_PEER_POLICY_MODE"</span>, <span class="s">"Peer Policy &amp; CORS Boundary"</span>, <span class="n">6</span>, <span class="s">"critical"</span>, safePeerMode, <span class="c">/* ... */</span>);
+
+<span class="k">const</span> allowedPeers = Array.isArray(manifest?.allowed_peers) ? manifest.allowed_peers : [];
+<span class="k">const</span> hasWildcardPeer = allowedPeers.some(p =&gt; <span class="k">typeof</span> p === <span class="s">"string"</span> &amp;&amp; p.includes(<span class="s">"*"</span>));
+add(<span class="s">"P2_NO_WILDCARD_PEERS"</span>, <span class="s">"Peer Policy &amp; CORS Boundary"</span>, <span class="n">5</span>, <span class="s">"critical"</span>, !hasWildcardPeer, <span class="c">/* ... */</span>);
+
+<span class="k">const</span> insecurePeers = allowedPeers.filter(p =&gt; <span class="k">typeof</span> p === <span class="s">"string"</span> &amp;&amp; /^http:\/\<span class="c">//i.test(p));</span>
+add(<span class="s">"P3_HTTPS_PEER_ORIGINS"</span>, <span class="s">"Peer Policy &amp; CORS Boundary"</span>, <span class="n">4</span>, <span class="s">"medium"</span>, insecurePeers.length === <span class="n">0</span>, <span class="c">/* ... */</span>);</code></pre>
+<p>The asymmetry is the point: <em>public, read-only artifacts</em> should be world-readable, while <em>capabilities</em> (who the agents may talk to) should be an explicit allowlist of HTTPS origins. Conflating the two is the most common mistake I saw while testing real manifests: people set <code>*</code> everywhere to "make CORS errors go away" and silently grant their agents permission to call any origin.</p>
+<p>There's also a runtime subtlety. In the browser UI, the CORS header is not something you can read on an opaque failure; the request simply rejects. So the browser adapter treats "fetch failed" and "fetch succeeded" as the observable signals, while the Node CLI, which is not subject to CORS, reads the header directly and passes the literal value in. Both end up handing <code>auditBundle</code> the same <code>corsOrigin</code> string, which is exactly why that parameter exists.</p>
+
+<h2>5. The CLI adapter: fetch, normalize, delegate</h2>
+<p>The CLI in <code>bin/oaw-audit.mjs</code> is about a hundred lines, and almost all of it is I/O. Remote audits fetch three artifacts in parallel, with a fallback from the root manifest to the <code>.well-known</code> location:</p>
+<pre><code class="lang-js"><span class="k">async</span> <span class="k">function</span> fetchJsonSafe(url) {
+  <span class="k">try</span> {
+    <span class="k">const</span> res = <span class="k">await</span> fetch(url);
+    <span class="k">if</span> (!res.ok) <span class="k">return</span> { ok: <span class="k">false</span>, data: <span class="k">null</span>, cors: res.headers.get(<span class="s">"access-control-allow-origin"</span>) };
+    <span class="k">const</span> data = <span class="k">await</span> res.json();
+    <span class="k">return</span> { ok: <span class="k">true</span>, data, cors: res.headers.get(<span class="s">"access-control-allow-origin"</span>) };
+  } <span class="k">catch</span> {
+    <span class="k">return</span> { ok: <span class="k">false</span>, data: <span class="k">null</span>, cors: <span class="k">null</span> };
+  }
+}
+
+<span class="k">async</span> <span class="k">function</span> auditRemoteUrl(baseUrl) {
+  <span class="k">const</span> cleanBase = baseUrl.replace(/\/+$/, <span class="s">""</span>);
+  <span class="k">const</span> [mRes, wkRes, mcpRes] = <span class="k">await</span> Promise.all([
+    fetchJsonSafe(<span class="s">`${cleanBase}/agent-manifest.json`</span>),
+    fetchJsonSafe(<span class="s">`${cleanBase}/.well-known/agent-manifest.json`</span>),
+    fetchJsonSafe(<span class="s">`${cleanBase}/agent-mcp.json`</span>)
+  ]);
+  <span class="k">const</span> manifest = mRes.data || wkRes.data;
+  <span class="k">let</span> network = <span class="k">null</span>;
+  <span class="k">const</span> hoconRel = manifest?.networks?.[<span class="n">0</span>]?.hocon;
+  <span class="k">if</span> (hoconRel) {
+    <span class="k">const</span> netUrl = <span class="k">new</span> URL(hoconRel, <span class="s">`${cleanBase}/`</span>).toString();
+    network = (<span class="k">await</span> fetchJsonSafe(netUrl)).data;
+  }
+  <span class="k">return</span> auditBundle({
+    siteUrl: cleanBase, manifest, network, agentMcp: mcpRes.data,
+    corsOrigin: mRes.cors || wkRes.cors || <span class="s">""</span>,
+    hasWellKnown: wkRes.ok
+  });
+}</code></pre>
+<p><code>fetchJsonSafe</code> never throws. A missing manifest isn't an exception; it's a finding, and the core already knows how to score <code>manifest = null</code>. Resolving the network path with <code>new URL(hoconRel, base)</code> rather than string concatenation correctly handles <code>./net.json</code>, <code>/net.json</code> and absolute URLs alike. And because the result is just another <code>auditBundle</code> call, the CLI and the web UI cannot disagree about a score.</p>
+
+<h2>6. Exit codes as an API</h2>
+<p>A CLI that's meant to run in CI has two outputs: what it prints and how it exits. I treat the exit code as the stable, machine-readable contract and stdout as the human one:</p>
+<pre><code class="lang-js"><span class="k">const</span> args = parseArgs(process.argv.slice(<span class="n">2</span>));
+<span class="k">const</span> isUrl = /^https?:\/\<span class="c">//i.test(args.target);</span>
+<span class="k">const</span> report = isUrl ? <span class="k">await</span> auditRemoteUrl(args.target) : <span class="k">await</span> auditLocalDir(args.target);
+
+<span class="k">if</span> (args.json) {
+  console.log(JSON.stringify(report, <span class="k">null</span>, <span class="n">2</span>));
+} <span class="k">else</span> {
+  console.log(report.markdownReport);
+}
+
+<span class="k">if</span> (report.score &lt; args.minScore) {
+  console.error(<span class="s">`\nFAILED: Trust score ${report.score} is below --min-score ${args.minScore}.`</span>);
+  process.exit(<span class="n">1</span>);
+}</code></pre>
+<p>A few deliberate choices:</p>
+<ul>
+<li><strong>Report always goes to stdout, failure reason to stderr.</strong> <code>oaw-audit site/ --json &gt; report.json</code> produces valid JSON even when the gate fails, so the artifact can be uploaded for review.</li>
+<li><strong>The threshold is the caller's decision.</strong> <code>--min-score</code> defaults to 0 (report-only) and lets a team start a new site at 50 and ratchet upward, instead of the tool imposing a single bar.</li>
+<li><strong>Exit 0 / 1 only.</strong> It's tempting to encode severity into exit codes (2 = warnings, 3 = critical), but most CI systems only distinguish zero from non-zero, and multi-valued codes tend to get swallowed by <code>|| true</code>. Detailed status belongs in the JSON.</li>
+<li><strong>Top-level <code>await</code>.</strong> Because the CLI is an <code>.mjs</code> module, there's no <code>main().catch()</code> boilerplate; an unhandled rejection exits non-zero by default in modern Node, which is the correct failure semantics for a gate.</li>
+</ul>
+<p>In a GitHub Actions workflow the whole thing is one line:</p>
+<pre><code class="lang-bash">node bin/oaw-audit.mjs ./site --min-score 85 --json &gt; oaw-report.json</code></pre>
+
+<h2>7. The browser adapter</h2>
+<p>The web UI imports the identical module with a relative <code>import</code>. No bundler: static hosting on GitHub Pages serves <code>.mjs</code> with a JavaScript MIME type, and every evergreen browser supports ES modules natively. The UI layer's job is to fetch artifacts (subject to real browser CORS, which is itself a useful signal), call <code>auditBundle</code>, and render <code>checks</code> grouped by <code>dimension</code>. Because the report is plain data, the same object also powers the Markdown export and a side-by-side <code>compareAudits(reportA, reportB)</code> diff.</p>
+
+<h2>8. Lessons</h2>
+<ol>
+<li><strong>Design the core's signature around data, not sources.</strong> Once <code>auditBundle</code> accepted objects instead of URLs, both runtimes became thin adapters and testing stopped needing mocks.</li>
+<li><strong>Graph algorithms belong in config validators.</strong> Anything with references (agents, CI jobs, Terraform modules, imports) has cycles and orphans waiting to happen. Thirty lines of DFS/BFS turn them into precise, actionable findings.</li>
+<li><strong>Model CORS as two policies.</strong> Read access to public artifacts and outbound capability are separate decisions; check them separately.</li>
+<li><strong>Treat exit codes as a contract.</strong> Report on stdout, reason on stderr, one non-zero code, and a user-supplied threshold.</li>
+</ol>
+<p>The full source, including tests and sample bundles, is on GitHub at <a href="https://github.com/Frokik/agentweb-inspector">Frokik/agentweb-inspector</a>, and the live inspector runs at <a href="https://frokik.github.io/agentweb-inspector/">frokik.github.io/agentweb-inspector</a>.</p>
+<p><a href="../">← All notes</a></p>
+<footer>© 2026 Oleksandr Parfonov · Licensed MIT (code samples) · <a href="https://github.com/Frokik/tech-notes">Source</a></footer></main></body></html>
